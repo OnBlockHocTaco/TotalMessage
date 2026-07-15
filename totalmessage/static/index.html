@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light" />
+    <title>TotalMessage — all your conversations</title>
+    <link rel="stylesheet" href="/static/styles.css?v=9" />
+  </head>
+  <body>
+    <main class="app-shell">
+      <aside class="sidebar" aria-label="Conversations">
+        <header class="sidebar-header">
+          <div class="eyebrow">TOTALMESSAGE</div>
+          <div class="title-row">
+            <h1>Inbox</h1>
+            <button class="icon-button" id="refreshButton" aria-label="Refresh conversations" title="Refresh">↻</button>
+          </div>
+          <label class="search">
+            <span aria-hidden="true">⌕</span>
+            <input id="searchInput" type="search" placeholder="Search conversations" autocomplete="off" />
+            <kbd>⌘ K</kbd>
+          </label>
+          <div class="inbox-tabs" role="tablist" aria-label="Inbox categories">
+            <button class="inbox-tab active" data-filter="people" role="tab" aria-selected="true">
+              <span class="tab-icon people-icon">●</span>
+              <span><strong>People</strong><small>Real conversations</small></span>
+              <span class="tab-count" data-count="people">0</span>
+            </button>
+            <button class="inbox-tab" data-filter="attention" role="tab" aria-selected="false">
+              <span class="tab-icon attention-icon">◆</span>
+              <span><strong>Attention</strong><small>Codes, tickets & updates</small></span>
+              <span class="tab-count" data-count="attention">0</span>
+            </button>
+            <button class="inbox-tab" data-filter="spam" role="tab" aria-selected="false">
+              <span class="tab-icon spam-icon">×</span>
+              <span><strong>Spam</strong><small>Promotions & campaigns</small></span>
+              <span class="tab-count" data-count="spam">0</span>
+            </button>
+          </div>
+          <div class="classifier-state" id="classifierStatus"><span></span>Preparing local sorter…</div>
+          <div class="status-filters" role="group" aria-label="Conversation status">
+            <button class="status-filter active" type="button" data-status="all">All</button>
+            <button class="status-filter" type="button" data-status="unread">Unread <span data-status-count="unread">0</span></button>
+            <button class="status-filter" type="button" data-status="reply">Needs reply <span data-status-count="reply">0</span></button>
+          </div>
+        </header>
+        <div id="conversationList" class="conversation-list" aria-live="polite"></div>
+        <section class="messenger-setup hidden" id="messengerSetup" aria-label="Connect Messenger">
+          <div class="setup-heading">
+            <div><strong id="messengerSetupTitle">Connect Messenger</strong><small>Use a private, dedicated Chrome profile</small></div>
+            <button type="button" class="setup-close" id="messengerSetupClose" aria-label="Close">×</button>
+          </div>
+          <ol class="setup-steps">
+            <li>Open the dedicated Chrome window and sign in to Messenger.</li>
+            <li>Complete 2FA and enter your encrypted-history PIN if Meta asks.</li>
+            <li>Return here and confirm; future syncs run headlessly.</li>
+          </ol>
+          <button type="button" class="import-button" id="messengerConnectButton">Open Messenger login</button>
+          <button type="button" class="import-button secondary hidden" id="messengerCompleteButton">I’m signed in</button>
+          <button type="button" class="import-button secondary hidden" id="messengerSyncButton">Sync now</button>
+          <p id="messengerSetupStatus">TotalMessage never reads or stores your password.</p>
+        </section>
+        <footer class="connection-card" id="connectionCard">
+          <span class="connection-icon">i</span>
+          <div>
+            <strong id="connectionTitle">Checking Messages…</strong>
+            <p id="connectionDetail">Your data stays on this Mac.</p>
+            <button type="button" class="connection-action" id="messengerSetupButton">Add Messenger</button>
+          </div>
+        </footer>
+      </aside>
+
+      <section class="chat-panel" aria-label="Current conversation">
+        <header class="chat-header">
+          <button class="back-button" id="backButton" aria-label="Back to conversations">‹</button>
+          <div class="avatar-card avatar-card-small">
+            <div class="avatar avatar-small" id="headerAvatar">—</div>
+            <span class="source-app-badge hidden" id="headerSourceBadge"></span>
+          </div>
+          <div class="chat-identity">
+            <h2 id="chatTitle">Select a conversation</h2>
+            <p><span class="service-dot"></span><span id="chatSubtitle">iMessage</span></p>
+          </div>
+          <a class="external-chat hidden" id="externalChatButton" href="https://www.messenger.com/" target="_blank" rel="noopener noreferrer">Open in Messenger ↗</a>
+        </header>
+
+        <div class="routing-bar hidden" id="routingBar">
+          <div>
+            <span class="routing-label">Filed in</span>
+            <strong id="routingCategory">People</strong>
+            <span class="routing-reason" id="routingReason"></span>
+          </div>
+          <div class="routing-actions" role="group" aria-label="Move conversation">
+            <span>Move to</span>
+            <button type="button" data-category="people">People</button>
+            <button type="button" data-category="attention">Attention</button>
+            <button type="button" data-category="spam">Spam</button>
+          </div>
+        </div>
+
+        <div class="empty-state" id="emptyState">
+          <div class="empty-mark"><span>◡</span></div>
+          <h2>Your conversations, in one calm place.</h2>
+          <p>Choose a chat to catch up and reply without bouncing between apps.</p>
+        </div>
+
+        <div class="message-scroll hidden" id="messageScroll">
+          <button class="load-older hidden" id="olderMessagesButton" type="button">Load older messages</button>
+          <div class="day-divider"><span>Recent</span></div>
+          <div class="messages" id="messages"></div>
+        </div>
+
+        <form class="composer hidden" id="composer">
+          <div class="composer-box">
+            <textarea id="messageInput" rows="1" maxlength="10000" placeholder="Message" aria-label="Message"></textarea>
+            <div class="composer-actions">
+              <span id="composerHint">Return to send · Shift + Return for a new line</span>
+              <button type="submit" class="send-button" id="sendButton" aria-label="Send message">↑</button>
+            </div>
+          </div>
+          <p class="send-status" id="sendStatus" role="status"></p>
+        </form>
+      </section>
+    </main>
+    <script src="/static/app.js?v=14" defer></script>
+  </body>
+</html>

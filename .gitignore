@@ -1,0 +1,49 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Local secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Private local message data and browser sessions
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+data/
+imports/
+uploads/
+messenger-browser-profile/
+messenger-diagnostics/
+*.zip
+
+# Logs and test output
+*.log
+test-results/
+playwright-report/
+
+# Editors and operating systems
+.DS_Store
+.idea/
+.vscode/
