@@ -4,7 +4,12 @@ const state = {
   chatCursor: null, chatHasMore: false, loadingOlderChats: false, messageCursor: null,
   syncCursor: null, capabilities: {},
   liveSyncing: false, liveSyncReady: false,
+  messengerLive: false, messengerCanLoadMore: true,
+  messengerActivityCount: 0, messengerActivityMessage: "", messengerRemoteSyncing: false,
+  refreshingChatIds: new Set(), chatRefreshTimes: new Map(), messengerRefreshTimer: null,
+  loadingOlderMessages: false,
   pendingSend: null,
+  cacheEpoch: 0,
 };
 
 const LIVE_SYNC_INTERVAL_MS = 3000;
@@ -24,8 +29,9 @@ const els = {
   olderMessages: $("#olderMessagesButton"),
   externalChat: $("#externalChatButton"), messengerSetup: $("#messengerSetup"),
   messengerSetupButton: $("#messengerSetupButton"), messengerSetupClose: $("#messengerSetupClose"),
-  messengerConnect: $("#messengerConnectButton"), messengerComplete: $("#messengerCompleteButton"),
-  messengerSync: $("#messengerSyncButton"), messengerSetupStatus: $("#messengerSetupStatus"),
+  messengerConnect: $("#messengerConnectButton"), messengerSync: $("#messengerSyncButton"),
+  messengerSetupStatus: $("#messengerSetupStatus"),
+  messengerDelete: $("#messengerDeleteButton"), messengerSyncStatus: $("#messengerSyncStatus"),
   messengerSetupTitle: $("#messengerSetupTitle"),
 };
 
@@ -54,6 +60,25 @@ function sourceBadge(chat, extraClass = "") {
   const app = sourceApp(chat);
   const fallback = app.icon ? "" : `<span aria-hidden="true">${escapeHtml(app.label.slice(0, 1).toUpperCase())}</span>`;
   return `<span class="source-app-badge source-${escapeHtml(app.id)} ${extraClass}" title="${escapeHtml(app.label)}" aria-label="From ${escapeHtml(app.label)}">${app.icon || fallback}</span>`;
+}
+
+function avatarMarkup(chat, extraClass = "") {
+  const fallback = `<span class="avatar-fallback">${escapeHtml(chat?.initials || "?")}</span>`;
+  const image = chat?.avatar_url
+    ? `<img class="avatar-image" src="${escapeHtml(chat.avatar_url)}" alt="" loading="lazy" referrerpolicy="no-referrer">`
+    : "";
+  return `<span class="avatar ${extraClass}">${fallback}${image}</span>`;
+}
+
+function bindAvatarFallbacks(root = document) {
+  root.querySelectorAll(".avatar-image").forEach((image) => {
+    image.addEventListener("error", () => image.remove(), { once: true });
+  });
+}
+
+function updateHeaderAvatar(chat) {
+  els.avatar.innerHTML = `<span class="avatar-fallback">${escapeHtml(chat?.initials || "?")}</span>${chat?.avatar_url ? `<img class="avatar-image" src="${escapeHtml(chat.avatar_url)}" alt="" referrerpolicy="no-referrer">` : ""}`;
+  bindAvatarFallbacks(els.avatar);
 }
 
 function updateHeaderSource(chat) {
@@ -130,7 +155,7 @@ function messageContent(message) {
   return `${attachments}${text}${previews}${fallback}`;
 }
 
-function bindMediaFallbacks() {
+function bindMediaFallbacks(pinToBottom = false) {
   els.messages.querySelectorAll(".url-image-candidate").forEach((image) => {
     const update = () => image.classList.toggle("loaded", image.naturalWidth > 0);
     image.addEventListener("load", update, { once: true });
@@ -138,9 +163,13 @@ function bindMediaFallbacks() {
     if (image.complete) update();
   });
   els.messages.querySelectorAll(".attachment-image img").forEach((image) => {
-    image.addEventListener("load", () => image.closest(".attachment-image")?.classList.add("loaded"), { once: true });
+    const loaded = () => {
+      image.closest(".attachment-image")?.classList.add("loaded");
+      if (pinToBottom) requestAnimationFrame(() => { els.scroll.scrollTop = els.scroll.scrollHeight; });
+    };
+    image.addEventListener("load", loaded, { once: true });
     image.addEventListener("error", () => image.remove(), { once: true });
-    if (image.complete && image.naturalWidth > 0) image.closest(".attachment-image")?.classList.add("loaded");
+    if (image.complete && image.naturalWidth > 0) loaded();
   });
 }
 
@@ -161,10 +190,14 @@ async function api(path, options = {}) {
   try {
     const response = await fetch(path, { ...fetchOptions, signal: controller.signal });
     const body = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(body.detail || "Something went wrong.");
+    if (!response.ok) {
+      const error = new Error(body.detail || "Something went wrong.");
+      error.status = response.status;
+      throw error;
+    }
     return body;
   } catch (error) {
-    if (error.name === "AbortError") throw new Error("Messages took too long to respond. Try refreshing once.");
+    if (error.name === "AbortError") throw new Error("This request took longer than expected.");
     throw error;
   } finally {
     clearTimeout(timeout);
@@ -207,8 +240,9 @@ function mergeLiveMessages(current, latest) {
   const messages = new Map(current.messages.map((message) => [String(message.id), message]));
   latest.messages.forEach((message) => messages.set(String(message.id), message));
   return [...messages.values()].sort((left, right) => {
-    const byTime = String(left.sent_at || "").localeCompare(String(right.sent_at || ""));
-    return byTime || Number(left.id) - Number(right.id);
+    const byTime = Date.parse(left.sent_at || 0) - Date.parse(right.sent_at || 0);
+    const bySequence = Number(left.sequence || 0) - Number(right.sequence || 0);
+    return byTime || bySequence || String(left.id).localeCompare(String(right.id));
   });
 }
 
@@ -235,7 +269,7 @@ function renderChats() {
     return `
       <button class="conversation ${chat.id === state.selectedId ? "active" : ""} ${status}" data-id="${escapeHtml(chat.id)}">
         <span class="avatar-card">
-          <span class="avatar">${escapeHtml(chat.initials)}</span>
+          ${avatarMarkup(chat)}
           ${sourceBadge(chat)}
         </span>
         <span class="conversation-copy">
@@ -249,6 +283,7 @@ function renderChats() {
       </button>`;
   }).join("") + olderChatsButton();
   els.list.querySelectorAll(".conversation").forEach((button) => button.addEventListener("click", () => selectChat(button.dataset.id)));
+  bindAvatarFallbacks(els.list);
   bindOlderChatsButton();
 }
 
@@ -261,14 +296,46 @@ function bindOlderChatsButton() {
   $("#olderChatsButton")?.addEventListener("click", loadOlderChats);
 }
 
+function normalizedSender(value) {
+  return String(value || "").trim().toLocaleLowerCase();
+}
+
+function isGroupConversation(chat) {
+  if (chat.is_group) return true;
+  if (sourceApp(chat).id !== "messenger") return false;
+  const senders = [...new Set(chat.messages
+    .filter((message) => !message.from_me && message.sender)
+    .map((message) => normalizedSender(message.sender)))];
+  if (senders.length > 1) return true;
+  return senders.some((sender) => sender !== normalizedSender(chat.title));
+}
+
+function conversationSubtitle(chat) {
+  if (!isGroupConversation(chat)) return chat.service;
+  const participantCount = Number(chat.participants?.length || 0);
+  const groupLabel = participantCount > 1 ? `${participantCount} people` : "Group";
+  return `${groupLabel} · ${chat.service}`;
+}
+
 function renderMessages(chat, scrollToBottom = true) {
-  els.messages.innerHTML = chat.messages.map((message) => `
-    <div class="message-row ${message.from_me ? "mine" : ""}">
-      ${!message.from_me && chat.is_group ? `<div class="sender-label">${escapeHtml(message.sender || "Unknown")}</div>` : ""}
+  const isGroup = isGroupConversation(chat);
+  els.messages.innerHTML = chat.messages.map((message, index) => {
+    const previous = chat.messages[index - 1];
+    const startsIncomingRun = !message.from_me && (
+      !previous
+      || previous.from_me
+      || normalizedSender(previous.sender) !== normalizedSender(message.sender)
+    );
+    const showSender = isGroup && startsIncomingRun;
+    const continuation = isGroup && !message.from_me && !startsIncomingRun;
+    return `
+    <div class="message-row ${message.from_me ? "mine" : ""} ${continuation ? "continuation" : ""}">
+      ${showSender ? `<div class="sender-label">${escapeHtml(message.sender || "Unknown sender")}</div>` : ""}
       <div class="bubble message-content">${messageContent(message)}</div>
       <div class="message-time">${timeLabel(message.sent_at)}</div>
-    </div>`).join("");
-  bindMediaFallbacks();
+    </div>`;
+  }).join("");
+  bindMediaFallbacks(scrollToBottom);
   els.olderMessages.classList.toggle("hidden", !chat.has_more);
   els.olderMessages.disabled = false;
   els.olderMessages.textContent = "Load older messages";
@@ -286,6 +353,9 @@ function renderRouting(classification) {
 }
 
 async function selectChat(id) {
+  const cacheEpoch = state.cacheEpoch;
+  const summary = state.chats.find((chat) => chat.id === id);
+  const tracksMessenger = sourceApp(summary).id === "messenger";
   state.selectedId = id;
   renderChats();
   els.shell.classList.add("chat-open");
@@ -296,12 +366,13 @@ async function selectChat(id) {
   els.messages.innerHTML = `<div class="list-message">Loading conversation…</div>`;
   els.sendStatus.textContent = "";
   try {
-    const chat = await api(`/api/chats/${encodeURIComponent(id)}?limit=100`);
+    const chat = await api(`/api/chats/${encodeURIComponent(id)}?limit=100`, { timeoutMs: 10000 });
+    if (cacheEpoch !== state.cacheEpoch || state.selectedId !== id) return;
     state.selectedChat = chat;
     state.messageCursor = chat.next_cursor;
     els.title.textContent = chat.title;
-    els.subtitle.textContent = chat.is_group ? `${chat.participants.length} people · ${chat.service}` : chat.service;
-    els.avatar.textContent = chat.initials;
+    els.subtitle.textContent = conversationSubtitle(chat);
+    updateHeaderAvatar(chat);
     updateHeaderSource(chat);
     const externalUrl = chat.external_url || "";
     els.externalChat.classList.toggle("hidden", !externalUrl);
@@ -313,23 +384,99 @@ async function selectChat(id) {
     els.hint.textContent = canSend ? "Return to send · Shift + Return for a new line" : (chat.snapshot ? "Imported snapshot · open Messenger to reply" : "Read-only conversation");
     renderRouting(chat.classification);
     renderMessages(chat);
+    if (tracksMessenger && state.messengerLive) scheduleMessengerRefresh(id, chat);
   } catch (error) {
+    if (cacheEpoch !== state.cacheEpoch || state.selectedId !== id) return;
     els.externalChat.classList.add("hidden");
     els.messages.innerHTML = `<div class="list-message">${escapeHtml(error.message)}</div>`;
   }
 }
 
+function scheduleMessengerRefresh(id, chat) {
+  clearTimeout(state.messengerRefreshTimer);
+  if (!state.messengerLive) return;
+  const lastRefresh = state.chatRefreshTimes.get(id) || 0;
+  if (Date.now() - lastRefresh < 30000) return;
+  state.messengerRefreshTimer = setTimeout(() => {
+    if (state.selectedId !== id || !state.messengerLive) return;
+    // Opening a conversation refreshes only the newest rendered viewport.
+    // Older history is fetched exclusively through "Load older messages" so
+    // the chat cannot jump backward during an ordinary open or resync.
+    refreshMessengerChat(id, null);
+  }, 250);
+}
+
+async function refreshMessengerChat(id, targetCount) {
+  if (!state.messengerLive || state.refreshingChatIds.has(id)) return;
+  const cacheEpoch = state.cacheEpoch;
+  state.refreshingChatIds.add(id);
+  beginMessengerActivity("Checking this Messenger chat for new messages…");
+  let continueBackfill = false;
+  try {
+    const targetQuery = targetCount
+      ? `?target_count=${encodeURIComponent(targetCount)}`
+      : "";
+    const result = await api(
+      `/api/chats/${encodeURIComponent(id)}/sync${targetQuery}`,
+      { method: "POST", timeoutMs: 180000 },
+    );
+    if (cacheEpoch !== state.cacheEpoch) return;
+    state.chatRefreshTimes.set(id, Date.now());
+    if (state.selectedId !== id) return;
+    const latest = await api(`/api/chats/${encodeURIComponent(id)}?limit=100`, { timeoutMs: 10000 });
+    if (cacheEpoch !== state.cacheEpoch || state.selectedId !== id) return;
+    const wasNearBottom = els.scroll.scrollHeight - els.scroll.scrollTop - els.scroll.clientHeight < 100;
+    if (state.selectedChat?.id === latest.id) {
+      latest.messages = mergeLiveMessages(state.selectedChat, latest);
+    }
+    state.selectedChat = latest;
+    state.messageCursor = latest.next_cursor;
+    renderMessages(latest, wasNearBottom);
+    continueBackfill = Boolean(
+      targetCount
+      &&
+      latest.has_more
+      && latest.messages.length < 100
+      && result.sync?.added > 0
+    );
+  } catch (error) {
+    if (error.status === 401 || error.status === 503) state.messengerLive = false;
+    if (state.selectedId === id && !state.selectedChat?.messages?.length) {
+      els.sendStatus.textContent = "Messenger could not refresh this conversation yet.";
+    }
+  } finally {
+    state.refreshingChatIds.delete(id);
+    endMessengerActivity();
+    if (continueBackfill && state.selectedId === id) {
+      const nextTarget = Math.min(100, targetCount + 25);
+      setTimeout(() => refreshMessengerChat(id, nextTarget), 500);
+    }
+  }
+}
+
 async function loadOlderMessages() {
-  if (!state.selectedChat?.has_more || state.selectedId === null) return;
+  if (!state.selectedChat?.has_more || state.selectedId === null || state.loadingOlderMessages) return;
+  state.loadingOlderMessages = true;
   const selectedId = state.selectedId;
   const previousHeight = els.scroll.scrollHeight;
   const previousTop = els.scroll.scrollTop;
   els.olderMessages.disabled = true;
   els.olderMessages.textContent = "Loading…";
+  const tracksMessenger = sourceApp(state.selectedChat).id === "messenger";
+  if (tracksMessenger) beginMessengerActivity("Loading older Messenger messages…");
   try {
-    const page = await api(`/api/chats/${encodeURIComponent(selectedId)}?limit=100&cursor=${encodeURIComponent(state.messageCursor)}`);
+    const requestedCursor = state.messageCursor || "0";
+    let page = await api(`/api/chats/${encodeURIComponent(selectedId)}?limit=100&cursor=${encodeURIComponent(requestedCursor)}`, { timeoutMs: 10000 });
+    if (tracksMessenger && !page.messages.length && page.has_more) {
+      const targetCount = Number(requestedCursor || 0) + 25;
+      await api(
+        `/api/chats/${encodeURIComponent(selectedId)}/sync?older=true&target_count=${encodeURIComponent(targetCount)}`,
+        { method: "POST", timeoutMs: 180000 },
+      );
+      page = await api(`/api/chats/${encodeURIComponent(selectedId)}?limit=100&cursor=${encodeURIComponent(requestedCursor)}`, { timeoutMs: 10000 });
+    }
     if (state.selectedId !== selectedId) return;
-    state.selectedChat.messages = [...page.messages, ...state.selectedChat.messages];
+    state.selectedChat.messages = mergeLiveMessages(page, state.selectedChat);
     state.selectedChat.has_more = page.has_more;
     state.messageCursor = page.next_cursor;
     renderMessages(state.selectedChat, false);
@@ -338,6 +485,9 @@ async function loadOlderMessages() {
     els.sendStatus.textContent = error.message;
     els.olderMessages.disabled = false;
     els.olderMessages.textContent = "Try loading older messages again";
+  } finally {
+    state.loadingOlderMessages = false;
+    if (tracksMessenger) endMessengerActivity();
   }
 }
 
@@ -346,35 +496,67 @@ function setClassifierStatus(message, tone = "") {
   els.classifierStatus.innerHTML = `<span></span>${escapeHtml(message)}`;
 }
 
+function renderMessengerActivity() {
+  const syncing = state.messengerActivityCount > 0 || state.messengerRemoteSyncing;
+  const visible = state.messengerLive || syncing;
+  els.messengerSyncStatus.classList.toggle("hidden", !visible);
+  els.messengerSyncStatus.classList.toggle("syncing", syncing);
+  els.messengerSyncStatus.querySelector("span:last-child").textContent = syncing
+    ? (state.messengerActivityMessage || "Checking Messenger for new messages…")
+    : "Messenger connected · checks for new messages automatically";
+  els.refresh.classList.toggle("syncing", syncing);
+  els.messengerSync.disabled = syncing;
+  els.messengerDelete.disabled = syncing;
+}
+
+function beginMessengerActivity(message) {
+  state.messengerActivityCount += 1;
+  state.messengerActivityMessage = message;
+  renderMessengerActivity();
+}
+
+function endMessengerActivity() {
+  state.messengerActivityCount = Math.max(0, state.messengerActivityCount - 1);
+  if (!state.messengerActivityCount) state.messengerActivityMessage = "";
+  renderMessengerActivity();
+}
+
 async function sortInbox() {
   if (state.sorting) return;
   state.sorting = true;
   setClassifierStatus("Sorting new senders…", "working");
   try {
     const result = await api("/api/classifications/run", {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ limit: 60 }), timeoutMs: 120000,
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ limit: 20 }), timeoutMs: 120000,
     });
     if (result.errors?.length) {
       setClassifierStatus(`Sorter paused: ${result.errors[0]}`, "warning");
     } else if (result.api_configured) {
-      setClassifierStatus("Smart sorting on · cached locally", "ready");
+      setClassifierStatus("Messages are sorted into People, Attention, and Spam", "ready");
     } else {
       setClassifierStatus("Rules active · add API key for uncertain senders", "warning");
     }
     if (result.classified > 0) await load(false);
   } catch (error) {
-    setClassifierStatus(error.message, "warning");
+    setClassifierStatus(
+      error.message.includes("longer than expected")
+        ? "Sorting paused · messages remain available"
+        : error.message,
+      "warning",
+    );
   } finally {
     state.sorting = false;
   }
 }
 
 async function load(runSorter = true) {
+  const cacheEpoch = state.cacheEpoch;
   els.refresh.classList.add("loading");
   try {
     const [status, result, classifierStatus] = await Promise.all([
       api("/api/status"), api("/api/chats?limit=60"), api("/api/classifications/status"),
     ]);
+    if (cacheEpoch !== state.cacheEpoch) return;
     state.mode = result.mode;
     state.chats = result.chats;
     state.chatCursor = result.next_cursor;
@@ -385,8 +567,18 @@ async function load(runSorter = true) {
     state.liveSyncReady = true;
     const iMessageConnected = Boolean(status.providers?.imessage?.connected);
     const messengerConnected = Boolean(status.providers?.messenger?.connected);
+    const messengerCachePresent = Boolean(status.providers?.messenger?.metadata?.cache_present);
     const messengerBrowser = status.providers?.messenger?.metadata?.browser || {};
     const messengerLive = Boolean(messengerBrowser.authenticated && messengerBrowser.running);
+    const messengerCanSync = messengerLive
+      || Boolean(messengerBrowser.saved_login)
+      || messengerBrowser.state === "awaiting_login";
+    state.messengerLive = messengerLive;
+    state.messengerRemoteSyncing = messengerBrowser.state === "syncing";
+    if (state.messengerRemoteSyncing && !state.messengerActivityCount) {
+      state.messengerActivityMessage = messengerBrowser.detail || "Messenger is syncing…";
+    }
+    state.chatHasMore = result.has_more || (messengerLive && state.messengerCanLoadMore);
     els.connection.classList.toggle("demo", !status.connected);
     els.connectionTitle.textContent = iMessageConnected && messengerLive
       ? "Messages + Messenger connected"
@@ -398,11 +590,12 @@ async function load(runSorter = true) {
     els.messengerSetupButton.textContent = messengerLive ? "Messenger settings" : messengerConnected ? "Make Messenger live" : "Connect Messenger";
     els.messengerSetupTitle.textContent = messengerLive ? "Messenger connected" : "Connect Messenger";
     els.messengerConnect.textContent = messengerBrowser.state === "login_required" ? "Reconnect Messenger" : "Open Messenger login";
-    els.messengerComplete.classList.toggle("hidden", messengerBrowser.state !== "awaiting_login");
-    els.messengerSync.classList.toggle("hidden", !messengerLive);
+    els.messengerSync.classList.toggle("hidden", !messengerCanSync);
+    els.messengerDelete.classList.toggle("hidden", !messengerCachePresent && !messengerLive);
+    renderMessengerActivity();
     if (messengerBrowser.last_error) els.messengerSetupStatus.textContent = messengerBrowser.last_error;
     setClassifierStatus(
-      classifierStatus.api_configured ? "Smart sorting on · cached locally" : "Rules active · add API key for uncertain senders",
+      classifierStatus.api_configured ? "Messages are sorted into People, Attention, and Spam" : "Basic sorting is on · add an API key for uncertain messages",
       classifierStatus.api_configured ? "ready" : "warning",
     );
     renderChats();
@@ -417,10 +610,20 @@ async function load(runSorter = true) {
 
 async function liveSync() {
   if (!state.liveSyncReady || state.mode === "demo" || !state.capabilities?.sync || state.liveSyncing || document.visibilityState !== "visible") return;
+  const cacheEpoch = state.cacheEpoch;
   state.liveSyncing = true;
   try {
     const sync = state.syncCursor ? `&sync_cursor=${encodeURIComponent(state.syncCursor)}` : "";
     const result = await api(`/api/chats?limit=60${sync}`, { timeoutMs: 10000 });
+    if (cacheEpoch !== state.cacheEpoch) return;
+    const messengerBrowser = result.browser || {};
+    state.messengerRemoteSyncing = messengerBrowser.state === "syncing";
+    if (state.messengerRemoteSyncing && !state.messengerActivityCount) {
+      state.messengerActivityMessage = messengerBrowser.detail || "Messenger is syncing…";
+    } else if (!state.messengerRemoteSyncing && !state.messengerActivityCount) {
+      state.messengerActivityMessage = "";
+    }
+    renderMessengerActivity();
     if (result.unchanged) return;
     const previous = new Map(state.chats.map((chat) => [chat.id, chat]));
     const changedIncoming = result.chats.filter((chat) => {
@@ -443,12 +646,14 @@ async function liveSync() {
       const wasNearBottom = els.scroll.scrollHeight - els.scroll.scrollTop - els.scroll.clientHeight < 100;
       const oldNewest = newestMessage(state.selectedChat);
       const latest = await api(`/api/chats/${encodeURIComponent(state.selectedId)}?limit=100`, { timeoutMs: 10000 });
+      if (cacheEpoch !== state.cacheEpoch) return;
       latest.messages = mergeLiveMessages(state.selectedChat, latest);
       latest.has_more = state.selectedChat.has_more || latest.has_more;
       state.messageCursor = latest.next_cursor;
       state.selectedChat = latest;
       els.title.textContent = latest.title;
-      els.subtitle.textContent = latest.is_group ? `${latest.participants.length} people · ${latest.service}` : latest.service;
+      els.subtitle.textContent = conversationSubtitle(latest);
+      updateHeaderAvatar(latest);
       updateHeaderSource(latest);
       renderRouting(latest.classification);
       renderMessages(latest, wasNearBottom);
@@ -468,21 +673,41 @@ async function liveSync() {
 
 async function loadOlderChats() {
   if (!state.chatHasMore || state.loadingOlderChats) return;
+  const cacheEpoch = state.cacheEpoch;
   state.loadingOlderChats = true;
+  let tracksMessenger = false;
   renderChats();
   try {
-    const result = await api(`/api/chats?limit=60&cursor=${encodeURIComponent(state.chatCursor)}`);
+    if (state.messengerLive && state.messengerCanLoadMore) {
+      tracksMessenger = true;
+      beginMessengerActivity("Loading older Messenger conversations…");
+      const remote = await api("/api/providers/messenger/conversations/older", { method: "POST", timeoutMs: 180000 });
+      if (cacheEpoch !== state.cacheEpoch) return;
+      if (!remote.sync?.added) state.messengerCanLoadMore = false;
+    }
+    const cursor = state.chatCursor || String(state.chats.length);
+    const result = await api(`/api/chats?limit=60&cursor=${encodeURIComponent(cursor)}`);
+    if (cacheEpoch !== state.cacheEpoch) return;
     const known = new Set(state.chats.map((chat) => chat.id));
     state.chats.push(...result.chats.filter((chat) => !known.has(chat.id)));
     state.chatCursor = result.next_cursor;
-    state.chatHasMore = result.has_more;
+    state.chatHasMore = result.has_more || (state.messengerLive && state.messengerCanLoadMore);
   } catch (error) {
     els.connectionDetail.textContent = error.message;
   } finally {
+    if (tracksMessenger) endMessengerActivity();
     state.loadingOlderChats = false;
     renderChats();
   }
 }
+
+els.scroll.addEventListener("scroll", () => {
+  if (els.scroll.scrollTop < 80) loadOlderMessages();
+});
+
+els.list.addEventListener("scroll", () => {
+  if (els.list.scrollHeight - els.list.scrollTop - els.list.clientHeight < 120) loadOlderChats();
+});
 
 function showMessengerSetup() {
   els.messengerSetup.classList.remove("hidden");
@@ -493,8 +718,8 @@ async function connectMessenger() {
   els.messengerSetupStatus.textContent = "Opening a dedicated Chrome window…";
   try {
     await api("/api/providers/messenger/connect", { method: "POST", timeoutMs: 90000 });
-    els.messengerSetupStatus.textContent = "Sign in and complete any security prompts in Chrome, then click “I’m signed in.”";
-    els.messengerComplete.classList.remove("hidden");
+    els.messengerSetupStatus.textContent = "Sign in and complete any security prompts in Chrome, then press Sync now.";
+    els.messengerSync.classList.remove("hidden");
   } catch (error) {
     els.messengerSetupStatus.textContent = error.message;
   } finally {
@@ -502,24 +727,9 @@ async function connectMessenger() {
   }
 }
 
-async function completeMessengerLogin() {
-  els.messengerComplete.disabled = true;
-  els.messengerSetupStatus.textContent = "Checking login and fetching recent conversations…";
-  try {
-    const result = await api("/api/providers/messenger/connect/complete", { method: "POST", timeoutMs: 4 * 60 * 1000 });
-    els.messengerSetupStatus.textContent = `Connected. Found ${result.sync.conversations} recent conversations.`;
-    await load(true);
-    setTimeout(() => els.messengerSetup.classList.add("hidden"), 1400);
-  } catch (error) {
-    els.messengerSetupStatus.textContent = error.message;
-  } finally {
-    els.messengerComplete.disabled = false;
-  }
-}
-
 async function syncMessenger() {
-  els.messengerSync.disabled = true;
-  els.messengerSetupStatus.textContent = "Syncing Messenger…";
+  beginMessengerActivity("Checking Messenger login and syncing recent conversations…");
+  els.messengerSetupStatus.textContent = "Checking login and syncing Messenger…";
   try {
     const result = await api("/api/providers/messenger/sync", { method: "POST", timeoutMs: 4 * 60 * 1000 });
     els.messengerSetupStatus.textContent = `Synced ${result.sync.conversations} recent conversations.`;
@@ -527,7 +737,62 @@ async function syncMessenger() {
   } catch (error) {
     els.messengerSetupStatus.textContent = error.message;
   } finally {
-    els.messengerSync.disabled = false;
+    endMessengerActivity();
+  }
+}
+
+function clearSelectedChat() {
+  clearTimeout(state.messengerRefreshTimer);
+  state.messengerRefreshTimer = null;
+  state.selectedId = null;
+  state.selectedChat = null;
+  state.messageCursor = null;
+  state.loadingOlderMessages = false;
+  state.pendingSend = null;
+  els.shell.classList.remove("chat-open");
+  els.empty.classList.remove("hidden");
+  els.scroll.classList.add("hidden");
+  els.composer.classList.add("hidden");
+  els.routingBar.classList.add("hidden");
+  els.externalChat.classList.add("hidden");
+  els.messages.innerHTML = "";
+  els.title.textContent = "Select a conversation";
+  els.subtitle.textContent = "iMessage";
+  els.avatar.textContent = "—";
+  els.sendStatus.textContent = "";
+}
+
+async function deleteMessengerData() {
+  const confirmed = window.confirm(
+    "Permanently delete every locally stored Messenger chat, message, attachment reference, copied export, and timestamp? Nothing will be synced afterward. Your dedicated Messenger login will remain available.",
+  );
+  if (!confirmed) return;
+
+  state.cacheEpoch += 1;
+  state.liveSyncReady = false;
+  state.liveSyncing = false;
+  state.syncCursor = null;
+  state.chatCursor = null;
+  state.chatHasMore = false;
+  state.messengerCanLoadMore = true;
+  state.refreshingChatIds.clear();
+  state.chatRefreshTimes.clear();
+  state.chats = state.chats.filter((chat) => sourceApp(chat).id !== "messenger");
+  clearSelectedChat();
+  renderChats();
+
+  beginMessengerActivity("Deleting all local Messenger data…");
+  els.messengerSetupStatus.textContent = "Deleting all cached Messenger data. Nothing is being retained…";
+  try {
+    const result = await api("/api/providers/messenger/cache", { method: "DELETE", timeoutMs: 5 * 60 * 1000 });
+    const deleted = result.deleted || {};
+    els.messengerSetupStatus.textContent = `Deleted ${deleted.chats || 0} chats and ${deleted.messages || 0} messages. Messenger data is empty; press Sync now when you want to fetch it again.`;
+    await load(false);
+  } catch (error) {
+    els.messengerSetupStatus.textContent = error.message;
+    await load(false);
+  } finally {
+    endMessengerActivity();
   }
 }
 
@@ -564,8 +829,8 @@ els.refresh.addEventListener("click", () => load(true));
 els.messengerSetupButton.addEventListener("click", showMessengerSetup);
 els.messengerSetupClose.addEventListener("click", () => els.messengerSetup.classList.add("hidden"));
 els.messengerConnect.addEventListener("click", connectMessenger);
-els.messengerComplete.addEventListener("click", completeMessengerLogin);
 els.messengerSync.addEventListener("click", syncMessenger);
+els.messengerDelete.addEventListener("click", deleteMessengerData);
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") liveSync();
 });

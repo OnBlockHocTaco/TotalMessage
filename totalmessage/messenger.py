@@ -77,7 +77,84 @@ def _initials(label: str) -> str:
 def _iso(timestamp_ms: int | None) -> str | None:
     if not timestamp_ms:
         return None
-    return datetime.fromtimestamp(timestamp_ms / 1000, tz=UTC).isoformat()
+    normalized = _normalize_timestamp_ms(timestamp_ms)
+    try:
+        return datetime.fromtimestamp(normalized / 1000, tz=UTC).isoformat()
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _is_group_conversation(
+    row: sqlite3.Row, participants: list[str], owner_name: str | None
+) -> bool:
+    """Recognize groups from export participants or live message senders."""
+    self_names = {"you", "me"}
+    if owner_name:
+        self_names.add(owner_name.strip().casefold())
+    other_participants = {
+        str(name).strip().casefold()
+        for name in participants
+        if str(name).strip() and str(name).strip().casefold() not in self_names
+    }
+    if len(other_participants) > 1:
+        return True
+    if str(row["source"]) != "web":
+        return False
+    # Live Messenger does not expose its participant list in the inbox row.
+    # A named group is still identifiable when multiple people have spoken, or
+    # when a message sender differs from the conversation's group title.
+    return bool(row["incoming_sender_count"] > 1 or row["has_non_title_sender"])
+
+
+def _normalize_timestamp_ms(value: Any) -> int:
+    """Normalize rendered seconds/microseconds to milliseconds without rejecting test fixtures."""
+    try:
+        timestamp = int(float(value or 0))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    # Messenger sometimes renders Unix seconds or microseconds depending on
+    # which React surface supplied the accessibility timestamp.
+    if 1_000_000_000 <= timestamp < 100_000_000_000:
+        timestamp *= 1000
+    while timestamp > 4_102_444_800_000:  # 2100-01-01 in milliseconds
+        timestamp //= 1000
+    return timestamp
+
+
+def _valid_web_attachments(items: Any) -> list[dict[str, Any]]:
+    """Keep durable message media while rejecting Messenger UI chrome."""
+    result: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        url = str(item.get("url") or "").strip()
+        name = str(item.get("name") or "Messenger attachment").strip()
+        if not _is_web_media_url(url) or url in seen:
+            continue
+        lowered = f"{name} {url[:512]}".casefold()
+        # Meta's CDN uses the `-1` image class for profile photos. Those images
+        # sit inside incoming message rows as sender chrome, not message media.
+        is_profile_photo = bool(re.search(r"/v/t\d+\.\d+-1/", url, re.IGNORECASE))
+        is_ui_image = bool(
+            re.search(r"\b(?:avatar|profile picture|profile photo|contact photo)\b", lowered)
+            or "emoji" in lowered
+        )
+        if is_profile_photo or is_ui_image:
+            continue
+        seen.add(url)
+        result.append({**item, "url": url, "name": name})
+    return result
+
+
+def _is_web_media_url(url: str) -> bool:
+    if url.startswith(("https://", "http://")):
+        return True
+    # Messenger renders encrypted-history photos as in-memory raster data
+    # URLs. Keep only bounded, non-SVG image formats safe for an <img> source.
+    return len(url) <= 15_000_000 and bool(
+        re.match(r"^data:image/(?:jpeg|png|webp|gif|avif);base64,", url, re.IGNORECASE)
+    )
 
 
 def _safe_member(name: str) -> PurePosixPath:
@@ -95,6 +172,7 @@ class MessengerStore:
     """
 
     ATTACHMENT_KEYS = ("photos", "videos", "audio_files", "files", "gifs")
+    WEB_CAPTURE_VERSION = "8"
 
     def __init__(self, database: Path | None = None, imports_dir: Path | None = None) -> None:
         data_dir = _default_data_dir()
@@ -126,7 +204,9 @@ class MessengerStore:
                 external_url TEXT NOT NULL,
                 imported_at TEXT NOT NULL,
                 source TEXT NOT NULL DEFAULT 'export',
-                unread_count INTEGER NOT NULL DEFAULT 0
+                unread_count INTEGER NOT NULL DEFAULT 0,
+                history_exhausted INTEGER NOT NULL DEFAULT 0,
+                avatar_url TEXT
             );
             CREATE TABLE IF NOT EXISTS messages (
                 id TEXT PRIMARY KEY,
@@ -137,6 +217,7 @@ class MessengerStore:
                 has_text INTEGER NOT NULL,
                 from_me INTEGER NOT NULL,
                 source TEXT NOT NULL DEFAULT 'export',
+                capture_order INTEGER NOT NULL DEFAULT 0,
                 FOREIGN KEY(chat_id) REFERENCES chats(id)
             );
             CREATE INDEX IF NOT EXISTS messages_chat_time
@@ -155,8 +236,52 @@ class MessengerStore:
         )
         self._ensure_column(connection, "chats", "source", "TEXT NOT NULL DEFAULT 'export'")
         self._ensure_column(connection, "chats", "unread_count", "INTEGER NOT NULL DEFAULT 0")
+        self._ensure_column(connection, "chats", "history_exhausted", "INTEGER NOT NULL DEFAULT 0")
+        self._ensure_column(connection, "chats", "avatar_url", "TEXT")
         self._ensure_column(connection, "messages", "source", "TEXT NOT NULL DEFAULT 'export'")
+        self._ensure_column(connection, "messages", "capture_order", "INTEGER NOT NULL DEFAULT 0")
         self._ensure_column(connection, "attachments", "remote_url", "TEXT")
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS messages_chat_sequence "
+            "ON messages(chat_id, timestamp_ms DESC, capture_order DESC, id DESC)"
+        )
+        capture_version = connection.execute(
+            "SELECT value FROM settings WHERE key = 'web_capture_version'"
+        ).fetchone()
+        if capture_version is None or str(capture_version[0]) != self.WEB_CAPTURE_VERSION:
+            # Extractor upgrades are additive. Existing captures remain visible
+            # until corrected rows with the same Messenger IDs replace them.
+            connection.execute(
+                "UPDATE chats SET history_exhausted = 0 WHERE source = 'web'"
+            )
+            max_plausible_timestamp = int(datetime.now(UTC).timestamp() * 1000) + 86_400_000
+            connection.execute(
+                """
+                UPDATE chats SET
+                    updated_ms = COALESCE(
+                        (SELECT timestamp_ms FROM messages
+                         WHERE chat_id = chats.id
+                           AND (timestamp_ms < 1000000000000 OR timestamp_ms <= ?)
+                         ORDER BY timestamp_ms DESC, capture_order DESC, id DESC LIMIT 1),
+                        updated_ms
+                    ),
+                    latest_from_me = COALESCE(
+                        (SELECT from_me FROM messages
+                         WHERE chat_id = chats.id
+                           AND (timestamp_ms < 1000000000000 OR timestamp_ms <= ?)
+                         ORDER BY timestamp_ms DESC, capture_order DESC, id DESC LIMIT 1),
+                        latest_from_me
+                    )
+                WHERE source = 'web'
+                """,
+                (max_plausible_timestamp, max_plausible_timestamp),
+            )
+            connection.execute(
+                "INSERT INTO settings(key, value) VALUES ('web_capture_version', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (self.WEB_CAPTURE_VERSION,),
+            )
+            connection.commit()
         return connection
 
     @staticmethod
@@ -166,13 +291,13 @@ class MessengerStore:
             connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
     def _setting(self, key: str) -> str | None:
-        with self._connect() as connection:
+        with self._lock, self._connect() as connection:
             row = connection.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
         return str(row["value"]) if row else None
 
     def status(self) -> MessengerStatus:
         try:
-            with self._connect() as connection:
+            with self._lock, self._connect() as connection:
                 count = int(connection.execute("SELECT COUNT(*) FROM chats").fetchone()[0])
         except (sqlite3.Error, OSError) as error:
             return MessengerStatus(False, "messenger", f"Messenger index unavailable: {error}")
@@ -186,16 +311,31 @@ class MessengerStore:
         return MessengerStatus(True, "messenger", f"{count} Messenger chats imported for {owner}.")
 
     def owner_name(self) -> str | None:
-        return self._setting("owner_name")
+        try:
+            return self._setting("owner_name")
+        except (sqlite3.Error, OSError):
+            return None
+
+    def cache_present(self) -> bool:
+        """Report cache artifacts without opening a possibly corrupt database."""
+        return self.imports_dir.exists() or any(
+            path.exists()
+            for path in (
+                self.database,
+                Path(f"{self.database}-wal"),
+                Path(f"{self.database}-shm"),
+                Path(f"{self.database}-journal"),
+            )
+        )
 
     def web_conversation_needs_sync(self, thread_id: str, preview: str) -> bool:
         thread_key = f"web/{thread_id}"
-        with self._connect() as connection:
+        with self._lock, self._connect() as connection:
             row = connection.execute(
                 """
                 SELECT c.id,
                        (SELECT text FROM messages WHERE chat_id = c.id
-                        ORDER BY timestamp_ms DESC, id DESC LIMIT 1) AS latest_text
+                        ORDER BY timestamp_ms DESC, capture_order DESC, id DESC LIMIT 1) AS latest_text
                 FROM chats c
                 WHERE c.thread_key = ? OR c.external_url LIKE ?
                 LIMIT 1
@@ -204,11 +344,55 @@ class MessengerStore:
             ).fetchone()
         if row is None:
             return True
-        return bool(preview and preview not in str(row["latest_text"] or ""))
+        normalized = re.sub(r"^(?:you:\s*|you sent\s+)", "", preview, flags=re.IGNORECASE)
+        latest = str(row["latest_text"] or "")
+        if not latest:
+            return True
+        return bool(normalized and normalized not in latest and latest not in normalized)
+
+    def delete_cache(self) -> dict[str, int | bool]:
+        """Permanently discard every normalized Messenger row and copied import."""
+        counts = {"chats": 0, "messages": 0, "attachments": 0}
+        with self._lock:
+            if self.database.exists():
+                try:
+                    with self._connect() as connection:
+                        for table in counts:
+                            counts[table] = int(
+                                connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                            )
+                except (sqlite3.Error, OSError):
+                    # A corrupt database is still removable. Counts are only
+                    # informational and must never prevent a destructive reset.
+                    pass
+
+            imports_deleted = self.imports_dir.exists()
+            if imports_deleted:
+                shutil.rmtree(self.imports_dir)
+
+            database_deleted = self.database.exists()
+            sidecars = (
+                Path(f"{self.database}-wal"),
+                Path(f"{self.database}-shm"),
+                Path(f"{self.database}-journal"),
+            )
+            for path in (self.database, *sidecars):
+                path.unlink(missing_ok=True)
+
+        return {
+            **counts,
+            "database_deleted": database_deleted,
+            "imports_deleted": imports_deleted,
+        }
 
     def upsert_web_conversation(
-        self, conversation: dict[str, Any], messages: list[dict[str, Any]]
-    ) -> str:
+        self,
+        conversation: dict[str, Any],
+        messages: list[dict[str, Any]],
+        *,
+        history_exhausted: bool | None = None,
+        publish_if_empty: bool = True,
+    ) -> str | None:
         """Merge the currently rendered Messenger thread into the normalized cache."""
         thread_id = str(conversation.get("thread_id") or "").strip()
         if not thread_id:
@@ -219,17 +403,53 @@ class MessengerStore:
         now = datetime.now(UTC).isoformat()
         title = str(conversation.get("title") or "Messenger conversation").strip()
         participants = [title]
-        source_timestamps = [int(item.get("timestamp_ms") or 0) for item in messages]
-        updated_ms = max(source_timestamps, default=0) or now_ms
-        latest_from_me = bool(messages[-1].get("from_me")) if messages else False
+        # Timestamps read from a message's accessibility label are authoritative.
+        # A thread-list time such as "6:00 PM" is only a guess at today's date,
+        # and must not make an old conversation look new.
+        max_plausible_timestamp = now_ms + 86_400_000
+        verified_messages: list[dict[str, Any]] = []
+        source_timestamps = []
+        for item in messages:
+            timestamp_ms = _normalize_timestamp_ms(item.get("timestamp_ms"))
+            plausible = timestamp_ms < 1_000_000_000_000 or timestamp_ms <= max_plausible_timestamp
+            attachments = _valid_web_attachments(item.get("attachments"))
+            has_content = bool(str(item.get("text") or "").strip() or attachments)
+            if (
+                timestamp_ms > 0
+                and plausible
+                and not item.get("timestamp_is_fallback")
+                and has_content
+            ):
+                verified_messages.append({**item, "attachments": attachments})
+                source_timestamps.append(timestamp_ms)
+        conversation_timestamp = _normalize_timestamp_ms(conversation.get("timestamp_ms"))
+        updated_ms = (
+            max(source_timestamps)
+            if source_timestamps
+            else conversation_timestamp
+        ) or now_ms
+        latest_from_me = (
+            bool(verified_messages[-1].get("from_me"))
+            if verified_messages
+            else bool(conversation.get("from_me"))
+        )
         unread_count = int(bool(conversation.get("unread")))
+        avatar_url = str(conversation.get("avatar_url") or "").strip() or None
+        if avatar_url and not _is_web_media_url(avatar_url):
+            avatar_url = None
 
         with self._lock, self._connect() as connection:
             existing = connection.execute(
-                "SELECT id, thread_key, updated_ms, latest_from_me FROM chats "
+                "SELECT id, thread_key, updated_ms, latest_from_me, history_exhausted FROM chats "
                 "WHERE thread_key = ? OR external_url LIKE ? LIMIT 1",
                 (thread_key, f"%/t/{thread_id}"),
             ).fetchone()
+            if not verified_messages and not publish_if_empty:
+                # A live scan is allowed to discover a thread, but it must not
+                # publish or mutate that thread until at least one message has
+                # a real calendar timestamp. This keeps guessed sidebar dates
+                # from briefly appearing in the inbox and moving later.
+                return None
             chat_id = str(existing["id"]) if existing else hashlib.sha256(thread_key.encode()).hexdigest()[:24]
             if existing and str(existing["thread_key"]) != thread_key:
                 # Match a JSON-seeded chat to its live thread without changing its public ID.
@@ -238,17 +458,20 @@ class MessengerStore:
                 """
                 INSERT INTO chats (
                     id, thread_key, title, participants_json, updated_ms,
-                    latest_from_me, external_url, imported_at, source, unread_count
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'web', ?)
+                    latest_from_me, external_url, imported_at, source, unread_count,
+                    history_exhausted, avatar_url
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'web', ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     title = excluded.title,
                     participants_json = excluded.participants_json,
-                    updated_ms = CASE WHEN ? THEN MAX(chats.updated_ms, excluded.updated_ms) ELSE chats.updated_ms END,
+                    updated_ms = CASE WHEN ? THEN excluded.updated_ms ELSE chats.updated_ms END,
                     latest_from_me = CASE WHEN ? THEN excluded.latest_from_me ELSE chats.latest_from_me END,
                     external_url = excluded.external_url,
                     imported_at = excluded.imported_at,
                     source = 'web',
-                    unread_count = excluded.unread_count
+                    unread_count = excluded.unread_count,
+                    avatar_url = COALESCE(excluded.avatar_url, chats.avatar_url),
+                    history_exhausted = CASE WHEN ? THEN excluded.history_exhausted ELSE chats.history_exhausted END
                 """,
                 (
                     chat_id,
@@ -260,19 +483,57 @@ class MessengerStore:
                     external_url,
                     now,
                     unread_count,
-                    int(bool(messages)),
-                    int(bool(messages)),
+                    int(history_exhausted) if history_exhausted is not None else 0,
+                    avatar_url,
+                    int(bool(source_timestamps)),
+                    int(bool(verified_messages)),
+                    int(history_exhausted is not None),
                 ),
             )
 
+            if existing and not verified_messages:
+                # Existing summaries always come from their accepted message
+                # rows. A later sidebar scan may update unread/title metadata,
+                # but can neither promote nor demote the chat's real date.
+                connection.execute(
+                    """
+                    UPDATE chats SET
+                        updated_ms = COALESCE(
+                            (SELECT timestamp_ms FROM messages
+                             WHERE chat_id = ?
+                               AND (timestamp_ms < 1000000000000 OR timestamp_ms <= ?)
+                             ORDER BY timestamp_ms DESC, capture_order DESC, id DESC LIMIT 1),
+                            updated_ms
+                        ),
+                        latest_from_me = COALESCE(
+                            (SELECT from_me FROM messages
+                             WHERE chat_id = ?
+                               AND (timestamp_ms < 1000000000000 OR timestamp_ms <= ?)
+                             ORDER BY timestamp_ms DESC, capture_order DESC, id DESC LIMIT 1),
+                            latest_from_me
+                        )
+                    WHERE id = ?
+                    """,
+                    (
+                        chat_id,
+                        max_plausible_timestamp,
+                        chat_id,
+                        max_plausible_timestamp,
+                        chat_id,
+                    ),
+                )
+
             duplicate_counter: dict[str, int] = {}
-            for index, message in enumerate(messages):
+            for index, message in enumerate(verified_messages):
                 sender = str(message.get("sender") or ("You" if message.get("from_me") else title))
-                timestamp_ms = int(message.get("timestamp_ms") or (updated_ms - len(messages) + index))
+                timestamp_ms = _normalize_timestamp_ms(message.get("timestamp_ms"))
                 text = str(message.get("text") or "").strip() or None
                 external_id = str(message.get("external_id") or "").strip()
+                attachment_urls = sorted(
+                    str(item.get("url") or "") for item in message.get("attachments") or []
+                )
                 signature = json.dumps(
-                    [thread_id, sender, timestamp_ms if external_id else None, text],
+                    [thread_id, sender, timestamp_ms, text, attachment_urls],
                     ensure_ascii=False,
                     separators=(",", ":"),
                 )
@@ -280,18 +541,57 @@ class MessengerStore:
                 duplicate_counter[signature] = occurrence + 1
                 identity = external_id or f"{signature}:{occurrence}"
                 message_id = hashlib.sha256(f"web:{thread_id}:{identity}".encode()).hexdigest()[:32]
+                try:
+                    capture_order = int(message.get("capture_order", index))
+                except (TypeError, ValueError, OverflowError):
+                    capture_order = index
+                # Messenger may replace the provisional data-message-id on a
+                # freshly sent bubble with its canonical server ID. The DOM
+                # position and normalized message fields remain unchanged, so
+                # remove the provisional row before inserting the canonical
+                # one. Capture order keeps genuinely repeated messages sent in
+                # the same minute distinct.
+                alias_rows = connection.execute(
+                    """
+                    SELECT id FROM messages
+                    WHERE chat_id = ? AND source = 'web' AND id != ?
+                      AND sender IS ? AND timestamp_ms = ? AND text IS ?
+                      AND from_me = ? AND capture_order = ?
+                    """,
+                    (
+                        chat_id,
+                        message_id,
+                        sender,
+                        timestamp_ms,
+                        text,
+                        int(bool(message.get("from_me"))),
+                        capture_order,
+                    ),
+                ).fetchall()
+                alias_ids = [str(row["id"]) for row in alias_rows]
+                if alias_ids:
+                    placeholders = ",".join("?" for _ in alias_ids)
+                    connection.execute(
+                        f"DELETE FROM attachments WHERE message_id IN ({placeholders})",
+                        alias_ids,
+                    )
+                    connection.execute(
+                        f"DELETE FROM messages WHERE id IN ({placeholders})",
+                        alias_ids,
+                    )
                 connection.execute(
                     """
                     INSERT INTO messages
-                        (id, chat_id, sender, timestamp_ms, text, has_text, from_me, source)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, 'web')
+                        (id, chat_id, sender, timestamp_ms, text, has_text, from_me, source, capture_order)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 'web', ?)
                     ON CONFLICT(id) DO UPDATE SET
                         sender = excluded.sender,
                         timestamp_ms = excluded.timestamp_ms,
                         text = excluded.text,
                         has_text = excluded.has_text,
                         from_me = excluded.from_me,
-                        source = 'web'
+                        source = 'web',
+                        capture_order = excluded.capture_order
                     """,
                     (
                         message_id,
@@ -301,11 +601,19 @@ class MessengerStore:
                         text,
                         int(bool(text)),
                         int(bool(message.get("from_me"))),
+                        capture_order,
                     ),
+                )
+                # A browser recapture is authoritative for remote media on this
+                # message. Remove expired URLs and any profile-photo artifacts
+                # written by older extractors before inserting the clean set.
+                connection.execute(
+                    "DELETE FROM attachments WHERE message_id = ? AND remote_url IS NOT NULL",
+                    (message_id,),
                 )
                 for attachment in message.get("attachments") or []:
                     remote_url = str(attachment.get("url") or "")
-                    if not remote_url.startswith(("https://", "http://")):
+                    if not _is_web_media_url(remote_url):
                         continue
                     name = str(attachment.get("name") or "Messenger attachment")
                     mime_type = str(attachment.get("mime_type") or "application/octet-stream")
@@ -324,19 +632,61 @@ class MessengerStore:
                             remote_url,
                         ),
                     )
+            if verified_messages:
+                # The conversation summary is derived from committed message
+                # rows, never from Messenger's abbreviated thread-list clock.
+                # The whole upsert is one SQLite transaction, so the chat and
+                # its final timestamp become visible together.
+                connection.execute(
+                    """
+                    UPDATE chats
+                    SET updated_ms = COALESCE(
+                            (SELECT timestamp_ms FROM messages
+                             WHERE chat_id = chats.id
+                               AND (timestamp_ms < 1000000000000 OR timestamp_ms <= ?)
+                             ORDER BY timestamp_ms DESC, capture_order DESC, id DESC LIMIT 1),
+                            updated_ms
+                        ),
+                        latest_from_me = COALESCE(
+                            (SELECT from_me FROM messages
+                             WHERE chat_id = chats.id
+                               AND (timestamp_ms < 1000000000000 OR timestamp_ms <= ?)
+                             ORDER BY timestamp_ms DESC, capture_order DESC, id DESC LIMIT 1),
+                            latest_from_me
+                        )
+                    WHERE id = ?
+                    """,
+                    (max_plausible_timestamp, max_plausible_timestamp, chat_id),
+                )
             connection.commit()
         return chat_id
 
+    def web_message_count(self, chat_id: str) -> int:
+        with self._lock, self._connect() as connection:
+            return int(
+                connection.execute(
+                    "SELECT COUNT(*) FROM messages WHERE chat_id = ? AND source = 'web'",
+                    (chat_id,),
+                ).fetchone()[0]
+            )
+
+    def web_chat_count(self) -> int:
+        with self._lock, self._connect() as connection:
+            return int(
+                connection.execute("SELECT COUNT(*) FROM chats WHERE source = 'web'").fetchone()[0]
+            )
+
     def latest_message_id(self, chat_id: str) -> str:
-        with self._connect() as connection:
+        with self._lock, self._connect() as connection:
             row = connection.execute(
-                "SELECT id FROM messages WHERE chat_id = ? ORDER BY timestamp_ms DESC, id DESC LIMIT 1",
+                "SELECT id FROM messages WHERE chat_id = ? "
+                "ORDER BY timestamp_ms DESC, capture_order DESC, id DESC LIMIT 1",
                 (chat_id,),
             ).fetchone()
         return str(row["id"]) if row else "0"
 
     def find_outgoing_message(self, chat_id: str, text: str, after_id: str | None) -> str | None:
-        with self._connect() as connection:
+        with self._lock, self._connect() as connection:
             after = connection.execute(
                 "SELECT timestamp_ms FROM messages WHERE id = ? AND chat_id = ?", (after_id, chat_id)
             ).fetchone() if after_id and after_id != "0" else None
@@ -344,39 +694,69 @@ class MessengerStore:
                 """
                 SELECT id FROM messages
                 WHERE chat_id = ? AND from_me = 1 AND text = ? AND timestamp_ms >= ?
-                ORDER BY timestamp_ms DESC, id DESC LIMIT 1
+                ORDER BY timestamp_ms DESC, capture_order DESC, id DESC LIMIT 1
                 """,
                 (chat_id, text, int(after["timestamp_ms"]) if after else 0),
             ).fetchone()
         return str(row["id"]) if row else None
 
     def web_chat_url(self, chat_id: str) -> str | None:
-        with self._connect() as connection:
+        with self._lock, self._connect() as connection:
             row = connection.execute("SELECT external_url, source FROM chats WHERE id = ?", (chat_id,)).fetchone()
         if row is None or row["source"] != "web" or "/t/" not in row["external_url"]:
             return None
         return str(row["external_url"])
+
+    def web_chat_context(self, chat_id: str) -> dict[str, Any] | None:
+        with self._lock, self._connect() as connection:
+            row = connection.execute(
+                "SELECT title, updated_ms, external_url, unread_count, source, history_exhausted "
+                "FROM chats WHERE id = ?",
+                (chat_id,),
+            ).fetchone()
+        if row is None or row["source"] != "web" or "/t/" not in row["external_url"]:
+            return None
+        match = re.search(r"/t/([^/?#]+)", str(row["external_url"]))
+        if match is None:
+            return None
+        return {
+            "thread_id": match.group(1),
+            "href": str(row["external_url"]),
+            "title": str(row["title"]),
+            "timestamp_ms": int(row["updated_ms"]),
+            "unread": bool(row["unread_count"]),
+            "history_exhausted": bool(row["history_exhausted"]),
+        }
 
     def web_thread_id(self, chat_id: str) -> str:
         url = self.web_chat_url(chat_id) or ""
         match = re.search(r"/t/([^/?#]+)", url)
         return match.group(1) if match else ""
 
+    def web_chat_id_for_thread(self, thread_id: str) -> str | None:
+        with self._lock, self._connect() as connection:
+            row = connection.execute(
+                "SELECT id FROM chats WHERE thread_key = ? OR external_url LIKE ? LIMIT 1",
+                (f"web/{thread_id}", f"%/t/{thread_id}"),
+            ).fetchone()
+        return str(row["id"]) if row else None
+
     def chat_title(self, chat_id: str) -> str | None:
-        with self._connect() as connection:
+        with self._lock, self._connect() as connection:
             row = connection.execute("SELECT title FROM chats WHERE id = ?", (chat_id,)).fetchone()
         return str(row["title"]) if row else None
 
     def sync_cursor(self) -> str:
-        with self._connect() as connection:
+        with self._lock, self._connect() as connection:
             row = connection.execute(
                 """
                 SELECT (SELECT COUNT(*) FROM chats) AS chats,
                        (SELECT COUNT(*) FROM messages) AS messages,
-                       COALESCE((SELECT MAX(imported_at) FROM chats), '') AS imported_at
+                       COALESCE((SELECT MAX(updated_ms) FROM chats), 0) AS updated_ms,
+                       COALESCE((SELECT SUM(unread_count) FROM chats), 0) AS unread
                 """
             ).fetchone()
-        return f"{row['chats']}:{row['messages']}:{row['imported_at']}"
+        return f"{row['chats']}:{row['messages']}:{row['updated_ms']}:{row['unread']}"
 
     def import_path(self, source: Path, owner_name: str) -> ImportResult:
         source = source.expanduser().resolve()
@@ -628,12 +1008,21 @@ class MessengerStore:
         return ImportResult(len(chat_ids), len(message_ids), attachment_count, owner_name, source_label)
 
     def list_chats(self, limit: int = 60, offset: int = 0) -> list[dict[str, Any]]:
-        with self._connect() as connection:
+        with self._lock, self._connect() as connection:
             rows = connection.execute(
                 """
                 SELECT c.*,
                        (SELECT text FROM messages WHERE chat_id = c.id
-                        ORDER BY timestamp_ms DESC, id DESC LIMIT 1) AS preview_text
+                        ORDER BY timestamp_ms DESC, capture_order DESC, id DESC LIMIT 1) AS preview_text,
+                       (SELECT COUNT(DISTINCT LOWER(sender)) FROM messages
+                        WHERE chat_id = c.id AND from_me = 0
+                          AND sender IS NOT NULL AND TRIM(sender) != '') AS incoming_sender_count,
+                       EXISTS(
+                           SELECT 1 FROM messages
+                           WHERE chat_id = c.id AND from_me = 0
+                             AND sender IS NOT NULL AND TRIM(sender) != ''
+                             AND LOWER(TRIM(sender)) != LOWER(TRIM(c.title))
+                       ) AS has_non_title_sender
                 FROM chats c
                 ORDER BY updated_ms DESC, id DESC
                 LIMIT ? OFFSET ?
@@ -641,6 +1030,7 @@ class MessengerStore:
                 (max(1, min(limit, 1000)), max(0, offset)),
             ).fetchall()
         result = []
+        owner = self.owner_name()
         for row in rows:
             participants = json.loads(row["participants_json"])
             preview = row["preview_text"] or "Attachment or Messenger activity"
@@ -653,12 +1043,13 @@ class MessengerStore:
                     "guid": row["id"],
                     "title": row["title"],
                     "initials": _initials(row["title"]),
+                    "avatar_url": row["avatar_url"],
                     "preview": preview,
                     "updated_at": _iso(row["updated_ms"]),
                     "service": "Messenger export" if snapshot else "Messenger",
                     "participants": participants,
                     "participant_names": participants,
-                    "is_group": len(participants) > 2,
+                    "is_group": _is_group_conversation(row, participants, owner),
                     "unread_count": int(row["unread_count"]),
                     "is_unread": bool(row["unread_count"]),
                     "needs_reply": not bool(row["latest_from_me"]),
@@ -669,15 +1060,31 @@ class MessengerStore:
         return result
 
     def get_chat(self, chat_id: str, limit: int = 100, offset: int = 0) -> dict[str, Any] | None:
-        with self._connect() as connection:
-            chat_row = connection.execute("SELECT * FROM chats WHERE id = ?", (chat_id,)).fetchone()
+        with self._lock, self._connect() as connection:
+            chat_row = connection.execute(
+                """
+                SELECT c.*,
+                       (SELECT COUNT(DISTINCT LOWER(sender)) FROM messages
+                        WHERE chat_id = c.id AND from_me = 0
+                          AND sender IS NOT NULL AND TRIM(sender) != '') AS incoming_sender_count,
+                       EXISTS(
+                           SELECT 1 FROM messages
+                           WHERE chat_id = c.id AND from_me = 0
+                             AND sender IS NOT NULL AND TRIM(sender) != ''
+                             AND LOWER(TRIM(sender)) != LOWER(TRIM(c.title))
+                       ) AS has_non_title_sender
+                FROM chats c
+                WHERE c.id = ?
+                """,
+                (chat_id,),
+            ).fetchone()
             if chat_row is None:
                 return None
             page_limit = max(1, min(limit, 500))
             rows = connection.execute(
                 """
                 SELECT * FROM messages WHERE chat_id = ?
-                ORDER BY timestamp_ms DESC, id DESC LIMIT ? OFFSET ?
+                ORDER BY timestamp_ms DESC, capture_order DESC, id DESC LIMIT ? OFFSET ?
                 """,
                 (chat_id, page_limit + 1, max(0, offset)),
             ).fetchall()
@@ -702,6 +1109,7 @@ class MessengerStore:
                 }
             )
         participants = json.loads(chat_row["participants_json"])
+        owner = self.owner_name()
         snapshot = chat_row["source"] != "web"
         messages = []
         for row in reversed(page_rows):
@@ -713,6 +1121,7 @@ class MessengerStore:
                     "text": text,
                     "has_text": bool(row["has_text"]),
                     "sent_at": _iso(row["timestamp_ms"]),
+                    "sequence": int(row["capture_order"]),
                     "from_me": bool(row["from_me"]),
                     "is_read": True,
                     "sender": row["sender"],
@@ -726,12 +1135,13 @@ class MessengerStore:
             "guid": chat_row["id"],
             "title": chat_row["title"],
             "initials": _initials(chat_row["title"]),
+            "avatar_url": chat_row["avatar_url"],
             "preview": messages[-1]["text"] if messages else "Messenger conversation",
             "updated_at": _iso(chat_row["updated_ms"]),
             "service": "Messenger export" if snapshot else "Messenger",
             "participants": participants,
             "participant_names": participants,
-            "is_group": len(participants) > 2,
+            "is_group": _is_group_conversation(chat_row, participants, owner),
             "unread_count": int(chat_row["unread_count"]),
             "is_unread": bool(chat_row["unread_count"]),
             "needs_reply": not bool(chat_row["latest_from_me"]),
@@ -739,11 +1149,13 @@ class MessengerStore:
             "snapshot": snapshot,
             "messages": messages,
             "has_more": len(rows) > page_limit,
+            "local_has_more": len(rows) > page_limit,
+            "remote_has_more": chat_row["source"] == "web" and not bool(chat_row["history_exhausted"]),
             "next_offset": max(0, offset) + len(page_rows),
         }
 
     def attachment_file(self, attachment_id: int) -> tuple[Path, str, str] | None:
-        with self._connect() as connection:
+        with self._lock, self._connect() as connection:
             row = connection.execute("SELECT * FROM attachments WHERE id = ?", (attachment_id,)).fetchone()
             roots = [Path(item["path"]) for item in connection.execute("SELECT path FROM import_roots")]
         if row is None:

@@ -251,6 +251,7 @@ class MessengerProvider:
         return {
             "snapshot": not bool(browser and browser["authenticated"]),
             "owner_name": self.store.owner_name(),
+            "cache_present": self.store.cache_present(),
             "browser": browser,
         }
 
@@ -276,11 +277,16 @@ class MessengerProvider:
         self, native_chat_id: str, limit: int, cursor: str | None = None
     ) -> HistoryPage:
         offset = _offset(cursor)
+        live = bool(self.browser is not None and self.browser.ready)
         chat = self.store.get_chat(native_chat_id, limit, offset)
         if chat is None:
             return HistoryPage(None, None)
         public = self._public_chat(chat)
         next_offset = public.pop("next_offset")
+        local_has_more = bool(public.pop("local_has_more", public["has_more"]))
+        remote_has_more = bool(public.pop("remote_has_more", False))
+        public["history_complete"] = not remote_has_more
+        public["has_more"] = local_has_more or (live and remote_has_more)
         next_cursor = str(next_offset) if public["has_more"] else None
         public["next_cursor"] = next_cursor
         return HistoryPage(public, next_cursor)

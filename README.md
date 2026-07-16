@@ -54,9 +54,31 @@ TotalMessage never captures your password.
 4. Return to TotalMessage and click **I'm signed in**.
 
 TotalMessage verifies the session, closes the visible window, restarts the same
-profile headlessly, and fetches recent conversations. It then checks for updates
-every 20 seconds while the app is running. If Meta expires the session or asks
-for another security check, use **Messenger settings → Reconnect Messenger**.
+profile headlessly, and fetches recent conversations. The loaded inbox keeps
+Messenger's normal live connection open; TotalMessage watches its rendered
+conversation list locally and refreshes only a chat whose preview changes. This
+does not reload Messenger or poll Meta. A randomized check about every three
+minutes is retained only as a fallback in case the live page quietly disconnects.
+If Meta shows a temporary block or checkpoint, TotalMessage pauses all remote
+Messenger activity for an hour instead of retrying into the limit. If Meta
+expires the session or asks for another security check, use **Messenger settings
+→ Reconnect Messenger**.
+
+The background pass caches a small recent slice instead of trying to crawl the
+entire account. Opening a Messenger conversation displays its local cache
+immediately, then refreshes it in 25-message increments without blocking chat
+switching. Scrolling to the top loads and stores an older slice, while scrolling
+to the bottom of TotalMessage's conversation list asks Messenger to render the
+next set of older threads. Rendered Messenger timestamps are retained so cached
+threads stay in their real chronological order.
+
+For a clean start, use **Messenger settings → Delete Messenger data**. This
+permanently removes the Messenger SQLite database (including its WAL/SHM files),
+every cached chat/message/attachment reference, and copied JSON imports. It does
+not sync or rebuild afterward, and background Messenger polling remains paused
+so the cache stays empty. The dedicated Chrome login profile is kept; press
+**Sync now** when you intentionally want to fetch Messenger data again, or use
+the login option if the session has expired.
 
 The connector reads rendered conversation/message elements and sends through
 Messenger's rendered composer. Meta can change those elements; when extraction
@@ -124,8 +146,15 @@ ignored by Git and the API key should never be committed.
   Messages-compatible database, which is useful for testing.
 - `TOTALMESSAGE_CLASSIFIER_MODEL=gpt-5.4-nano` changes the API classifier model.
 - `TOTALMESSAGE_DATA_DIR=/path/to/data` changes TotalMessage's local data directory.
-- `MESSENGER_POLL_SECONDS=20` changes the background Messenger polling interval.
-- `MESSENGER_SYNC_CHAT_LIMIT=20` changes how many recent Messenger threads are checked.
+- `MESSENGER_POLL_SECONDS=180` changes the background Messenger polling interval
+  (values below 60 seconds are raised to 60).
+- `MESSENGER_SYNC_CHAT_LIMIT=10` changes how many recent Messenger sidebar rows
+  are inspected; unchanged conversations are not opened.
+- `MESSENGER_NAVIGATION_DELAY_SECONDS=2` adds a pause between changed conversations.
+- `MESSENGER_BLOCK_COOLDOWN_SECONDS=3600` controls how long remote activity pauses
+  after Messenger reports a temporary block (minimum five minutes).
+- `MESSENGER_HISTORY_SCROLL_LIMIT=12` caps the number of headless upward scrolls
+  used for one older-message request.
 - `MESSENGER_BROWSER_HEADLESS=0` keeps the Messenger browser visible after login for debugging.
 - `MESSENGER_BROWSER_CHANNEL=chrome` selects the installed Chromium channel.
 - `TOTALMESSAGE_NO_MESSENGER_BROWSER=1` disables automatic Messenger browser startup.

@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="light" />
     <title>TotalMessage — all your conversations</title>
-    <link rel="stylesheet" href="/static/styles.css?v=9" />
+    <link rel="stylesheet" href="/static/styles.css?v=11" />
   </head>
   <body>
     <main class="app-shell">
@@ -38,7 +38,10 @@
               <span class="tab-count" data-count="spam">0</span>
             </button>
           </div>
-          <div class="classifier-state" id="classifierStatus"><span></span>Preparing local sorter…</div>
+          <div class="classifier-state" id="classifierStatus"><span></span>Preparing inbox sorting…</div>
+          <div class="messenger-sync-state hidden" id="messengerSyncStatus" role="status">
+            <span></span><span>Messenger connected · checks for new messages automatically</span>
+          </div>
           <div class="status-filters" role="group" aria-label="Conversation status">
             <button class="status-filter active" type="button" data-status="all">All</button>
             <button class="status-filter" type="button" data-status="unread">Unread <span data-status-count="unread">0</span></button>
@@ -54,11 +57,11 @@
           <ol class="setup-steps">
             <li>Open the dedicated Chrome window and sign in to Messenger.</li>
             <li>Complete 2FA and enter your encrypted-history PIN if Meta asks.</li>
-            <li>Return here and confirm; future syncs run headlessly.</li>
+            <li>Return here and press Sync now; future syncs run headlessly.</li>
           </ol>
           <button type="button" class="import-button" id="messengerConnectButton">Open Messenger login</button>
-          <button type="button" class="import-button secondary hidden" id="messengerCompleteButton">I’m signed in</button>
           <button type="button" class="import-button secondary hidden" id="messengerSyncButton">Sync now</button>
+          <button type="button" class="import-button destructive" id="messengerDeleteButton">Delete Messenger data</button>
           <p id="messengerSetupStatus">TotalMessage never reads or stores your password.</p>
         </section>
         <footer class="connection-card" id="connectionCard">
@@ -123,6 +126,6 @@
         </form>
       </section>
     </main>
-    <script src="/static/app.js?v=14" defer></script>
+    <script src="/static/app.js?v=22" defer></script>
   </body>
 </html>

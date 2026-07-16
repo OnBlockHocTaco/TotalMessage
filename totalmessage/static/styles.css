@@ -57,7 +57,7 @@ h1 { margin: 5px 0 15px; font-family: Georgia, "Times New Roman", serif; font-si
 .icon-button, .more-button, .back-button { border: 0; background: transparent; cursor: pointer; border-radius: 50%; }
 .icon-button { width: 36px; height: 36px; font-size: 22px; color: var(--muted); }
 .icon-button:hover { background: #ecece5; color: var(--ink); }
-.icon-button.loading { animation: spin .8s linear infinite; }
+.icon-button.loading, .icon-button.syncing { animation: spin .8s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 .search {
   height: 44px; display: flex; align-items: center; gap: 10px; padding: 0 13px;
@@ -89,6 +89,10 @@ kbd { padding: 3px 7px; border: 1px solid #dedfd8; border-radius: 5px; backgroun
 .classifier-state.ready > span { background: #4ea66d; box-shadow: 0 0 0 3px rgba(78,166,109,.12); }
 .classifier-state.warning > span { background: #c18743; }
 .classifier-state.working > span { background: #6a8da0; animation: pulse 1s ease-in-out infinite; }
+.messenger-sync-state { display: flex; align-items: center; gap: 7px; min-height: 18px; padding: 3px 2px 0; color: #708078; font-size: 10px; }
+.messenger-sync-state > span:first-child { width: 6px; height: 6px; flex: 0 0 auto; border-radius: 50%; background: #4ea66d; box-shadow: 0 0 0 3px rgba(78,166,109,.12); }
+.messenger-sync-state.syncing { color: #4d7184; }
+.messenger-sync-state.syncing > span:first-child { background: #5b8da5; animation: pulse .8s ease-in-out infinite; }
 @keyframes pulse { 50% { opacity: .35; } }
 .status-filters { display: flex; gap: 6px; padding-top: 10px; }
 .status-filter { padding: 6px 9px; border: 1px solid #dedfd8; border-radius: 999px; background: transparent; color: #777c73; font-size: 10px; cursor: pointer; }
@@ -111,8 +115,10 @@ kbd { padding: 3px 7px; border: 1px solid #dedfd8; border-radius: 5px; backgroun
 .avatar-card { position: relative; width: 48px; height: 48px; display: block; flex: 0 0 auto; }
 .avatar {
   width: 48px; height: 48px; display: grid; place-items: center; flex: 0 0 auto;
-  border-radius: 50%; background: #dfe4dd; color: #526058; font-family: Georgia, serif; font-size: 15px;
+  position: relative; overflow: hidden; border-radius: 50%; background: #dfe4dd; color: #526058; font-family: Georgia, serif; font-size: 15px;
 }
+.avatar-fallback, .avatar-image { grid-area: 1 / 1; }
+.avatar-image { width: 100%; height: 100%; display: block; object-fit: cover; border-radius: inherit; }
 .source-app-badge {
   position: absolute; right: -2px; bottom: -2px; width: 19px; height: 19px;
   display: grid; place-items: center; overflow: hidden; border: 2px solid #fbfaf5;
@@ -165,6 +171,8 @@ kbd { padding: 3px 7px; border: 1px solid #dedfd8; border-radius: 5px; backgroun
 .import-button:disabled { opacity: .55; cursor: wait; }
 .import-button.secondary { margin-top: 6px; border: 1px solid #b9cde2; background: white; color: #316d99; }
 .import-button.secondary:hover { background: #edf5fd; }
+.import-button.destructive { margin-top: 6px; border: 1px solid #d9a5a5; background: white; color: #a52b2b; }
+.import-button.destructive:hover { background: #fff0f0; }
 .messenger-setup > p { min-height: 13px; margin: 7px 0 0; color: #7b838a; font-size: 9px; line-height: 1.4; }
 
 .chat-panel {
@@ -206,7 +214,8 @@ kbd { padding: 3px 7px; border: 1px solid #dedfd8; border-radius: 5px; backgroun
 .messages { width: 100%; max-width: 780px; margin: 26px auto 0; display: flex; flex-direction: column; gap: 5px; }
 .message-row { display: flex; flex-direction: column; align-items: flex-start; margin-top: 11px; }
 .message-row.mine { align-items: flex-end; }
-.sender-label { margin: 0 11px 5px; color: #92968e; font-size: 10px; }
+.message-row.continuation { margin-top: 2px; }
+.sender-label { margin: 0 11px 5px; color: #70766e; font-size: 11px; font-weight: 650; line-height: 1.2; }
 .bubble { max-width: min(68%, 560px); padding: 10px 14px; border-radius: 16px 16px 16px 4px; background: var(--bubble); font-size: 14px; line-height: 1.48; white-space: pre-wrap; overflow-wrap: anywhere; }
 .mine .bubble { border-radius: 16px 16px 4px 16px; background: var(--green); color: white; }
 .message-content:has(.attachment-image:first-child) { padding: 5px; overflow: hidden; }

@@ -4,6 +4,7 @@ import os
 import re
 import threading
 import time
+from base64 import b64encode
 from collections.abc import Callable
 
 
@@ -34,6 +35,7 @@ class ContactBook:
         self.ttl_seconds = ttl_seconds
         self._loader = loader
         self._names: dict[str, str] = {}
+        self._avatars: dict[str, str] = {}
         self._loaded_at = 0.0
         self._lock = threading.Lock()
         self.state = "not_loaded" if self.enabled else "disabled"
@@ -76,9 +78,11 @@ class ContactBook:
             ),
             Contacts.CNContactPhoneNumbersKey,
             Contacts.CNContactEmailAddressesKey,
+            Contacts.CNContactThumbnailImageDataKey,
         ]
         request = Contacts.CNContactFetchRequest.alloc().initWithKeysToFetch_(keys)
         names: dict[str, str] = {}
+        avatars: dict[str, str] = {}
 
         def collect(contact: object, _stop: object) -> None:
             name = Contacts.CNContactFormatter.stringFromContact_style_(
@@ -87,14 +91,25 @@ class ContactBook:
             )
             if not name:
                 return
+            thumbnail = contact.thumbnailImageData()
+            avatar = None
+            if thumbnail:
+                try:
+                    avatar = "data:image/jpeg;base64," + b64encode(bytes(thumbnail)).decode("ascii")
+                except (TypeError, ValueError):
+                    avatar = None
             for labeled_value in contact.phoneNumbers():
                 key = normalize_address(labeled_value.value().stringValue())
                 if key:
                     names.setdefault(key, str(name))
+                    if avatar:
+                        avatars.setdefault(key, avatar)
             for labeled_value in contact.emailAddresses():
                 key = normalize_address(str(labeled_value.value()))
                 if key:
                     names.setdefault(key, str(name))
+                    if avatar:
+                        avatars.setdefault(key, avatar)
 
         try:
             succeeded, _error = store.enumerateContactsWithFetchRequest_error_usingBlock_(
@@ -106,6 +121,7 @@ class ContactBook:
             self.state = "unavailable"
             return {}
         self.state = "ready" if succeeded else "unavailable"
+        self._avatars = avatars if succeeded else {}
         return names if succeeded else {}
 
     def _fetch(self) -> dict[str, str]:
@@ -131,6 +147,13 @@ class ContactBook:
             return None
         self._refresh_if_needed()
         return self._names.get(normalize_address(address))
+
+    def avatar(self, address: str | None) -> str | None:
+        """Return a small Contacts thumbnail as a browser-safe data URL."""
+        if not address:
+            return None
+        self._refresh_if_needed()
+        return self._avatars.get(normalize_address(address))
 
     def summary(self) -> dict[str, str]:
         details = {

@@ -94,6 +94,27 @@ def _with_classification(chat_item: dict) -> dict:
     return {**chat_item, "classification": classifier.display_for(chat_item)}
 
 
+def _messenger_http_error(error: MessengerBrowserError) -> HTTPException:
+    """Translate browser failures without presenting them as data conflicts."""
+    detail = str(error)
+    normalized = detail.lower()
+    if any(
+        phrase in normalized
+        for phrase in ("not signed in", "login expired", "not connected", "reconnect messenger")
+    ):
+        status_code = 401
+    elif "timed out" in normalized or "timeout" in normalized:
+        status_code = 504
+    elif any(
+        phrase in normalized
+        for phrase in ("only in the export", "not been matched to a live thread")
+    ):
+        status_code = 409
+    else:
+        status_code = 503
+    return HTTPException(status_code=status_code, detail=detail)
+
+
 @app.get("/", include_in_schema=False)
 def index() -> FileResponse:
     return FileResponse(STATIC / "index.html", headers={"Cache-Control": "no-store"})
@@ -168,7 +189,7 @@ def connect_messenger() -> dict:
     try:
         return {"ok": True, "browser": messenger_browser.begin_login()}
     except MessengerBrowserError as error:
-        raise HTTPException(status_code=503, detail=str(error)) from error
+        raise _messenger_http_error(error) from error
 
 
 @app.post("/api/providers/messenger/connect/complete")
@@ -178,7 +199,7 @@ def complete_messenger_login() -> dict:
         result = messenger_browser.finish_login()
         return {"ok": True, "sync": result, "browser": messenger_browser.status()}
     except MessengerBrowserError as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
+        raise _messenger_http_error(error) from error
 
 
 @app.post("/api/providers/messenger/sync")
@@ -187,7 +208,27 @@ def sync_messenger() -> dict:
         result = messenger_browser.sync_now()
         return {"ok": True, "sync": result, "browser": messenger_browser.status()}
     except MessengerBrowserError as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
+        raise _messenger_http_error(error) from error
+
+
+@app.delete("/api/providers/messenger/cache")
+def delete_messenger_cache() -> dict:
+    """Irreversibly delete all app-owned Messenger data without syncing."""
+    try:
+        result = messenger_browser.delete_cache()
+        return {"ok": True, "deleted": result, "browser": messenger_browser.status()}
+    except MessengerBrowserError as error:
+        raise _messenger_http_error(error) from error
+
+
+@app.post("/api/providers/messenger/conversations/older")
+def sync_older_messenger_conversations() -> dict:
+    """Scroll Messenger's rendered inbox and cache the next conversation batch."""
+    try:
+        result = messenger_browser.sync_older_conversations()
+        return {"ok": True, "sync": result, "browser": messenger_browser.status()}
+    except MessengerBrowserError as error:
+        raise _messenger_http_error(error) from error
 
 
 @app.get("/api/classifications/status")
@@ -217,6 +258,7 @@ def chats(
                 "sync_cursor": current_sync_cursor,
                 "chats": [],
                 "capabilities": provider.capabilities().public(),
+                **provider.metadata(),
             }
         page = provider.list_chats(limit, _cursor(cursor, offset))
         return {
@@ -265,6 +307,26 @@ def chat(
     if result is None:
         raise HTTPException(status_code=404, detail="Conversation not found.")
     return _with_classification(result)
+
+
+@app.post("/api/chats/{chat_id}/sync")
+def sync_chat_history(
+    chat_id: str,
+    older: bool = Query(False),
+    target_count: int = Query(30, ge=1, le=500),
+) -> dict:
+    provider, native_id = _provider_for_chat(chat_id)
+    if provider.provider != "messenger":
+        raise HTTPException(status_code=409, detail="This conversation is not a Messenger chat.")
+    try:
+        result = messenger_browser.sync_chat(
+            native_id,
+            older=older,
+            target_count=target_count,
+        )
+        return {"ok": True, "sync": result, "browser": messenger_browser.status()}
+    except MessengerBrowserError as error:
+        raise _messenger_http_error(error) from error
 
 
 @app.get("/api/providers/{provider_name}/attachments/{attachment_id}", include_in_schema=False)

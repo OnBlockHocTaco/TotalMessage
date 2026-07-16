@@ -289,6 +289,9 @@ class IMessageStore:
                     "guid": row["guid"],
                     "title": title,
                     "initials": _initials(title),
+                    "avatar_url": (
+                        self.contacts.avatar(handles[0]) if len(handles) == 1 else None
+                    ),
                     "preview": preview,
                     "updated_at": _apple_time(row["date"]),
                     "service": row["service"] or "iMessage",
